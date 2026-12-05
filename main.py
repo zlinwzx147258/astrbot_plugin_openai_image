@@ -307,6 +307,26 @@ class OpenAIImagePlugin(Star):
             logger.warning(f"[OpenAIImage] 读取本地参考图失败: {e}")
             return None
 
+    @staticmethod
+    def _normalize_to_png(data: bytes) -> bytes:
+        """将参考图统一转为标准 PNG（兼容 GIF 动图提取首帧、WebP 等），避免上游报 Invalid image data。"""
+        try:
+            from PIL import Image as PILImage
+
+            with PILImage.open(io.BytesIO(data)) as im:
+                if im.format == "PNG" and not getattr(im, "is_animated", False):
+                    return data
+                if getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1:
+                    im.seek(0)
+                mode = "RGBA" if im.mode in ("RGBA", "LA", "PA", "P") else "RGB"
+                converted = im.convert(mode)
+                out = io.BytesIO()
+                converted.save(out, format="PNG")
+                return out.getvalue()
+        except Exception as e:
+            logger.warning(f"[OpenAIImage] 参考图转码 PNG 失败，将使用原始字节: {e}")
+            return data
+
     async def _collect_reference_images(
         self, event: AstrMessageEvent
     ) -> list[bytes]:
@@ -330,7 +350,7 @@ class OpenAIImagePlugin(Star):
                     f"[OpenAIImage] 跳过过大参考图 ({len(data)/1024/1024:.1f}MB > {max_size_mb}MB)"
                 )
                 return
-            imgs.append(data)
+            imgs.append(self._normalize_to_png(data))
 
         for comp in event.message_obj.message:
             if isinstance(comp, CompImage):
@@ -373,11 +393,14 @@ class OpenAIImagePlugin(Star):
     # ---------------- LLM 工具 ----------------
 
     @filter.llm_tool(name="generate_image")
-    async def generate_image(self, event: AstrMessageEvent, prompt: str):
+    async def generate_image(
+        self, event: AstrMessageEvent, prompt: str, image_path: str = ""
+    ):
         """调用 OpenAI 生图模型生成一张全新的图片。当用户要求"画"、"生成图片"、"draw"、"来张图"、"画一张"等任何创作类图片请求时，必须优先使用此工具，不要使用代码解释器去网上下载现成图片。如果用户在消息中附带了或引用了图片，会自动作为参考图进行图生图（编辑/再创作）。
 
         Args:
             prompt(string): 图片的详细描述。建议英文以获得更好效果，应包含主体、风格、构图、光照等细节。当存在参考图时，应描述希望对参考图进行的修改或风格转换。
+            image_path(string): 可选。本地参考图片的绝对路径（例如使用代码解释器从 GIF 抽取的某一帧图片路径）。如果提供，将优先使用该图片作为参考图。
         """
         if not (self.config.get("enable_llm_tool", True)):
             yield event.plain_result("LLM 生图工具已被管理员禁用")
@@ -388,8 +411,18 @@ class OpenAIImagePlugin(Star):
             yield event.plain_result("生图失败：未提供描述")
             return
 
-        # 在主协程内同步收集参考图（依赖 event 上下文），随后丢到后台
-        refs = await self._collect_reference_images(event)
+        refs: list[bytes] = []
+        image_path = (image_path or "").strip()
+        if image_path:
+            try:
+                with open(image_path, "rb") as f:
+                    refs = [self._normalize_to_png(f.read())]
+            except Exception as e:
+                logger.warning(f"[OpenAIImage] 读取指定 image_path 失败 ({image_path}): {e}")
+
+        # 若未指定 image_path 或读取失败，则从消息上下文自动收集参考图
+        if not refs:
+            refs = await self._collect_reference_images(event)
         task = asyncio.create_task(
             self._bg_generate_and_send(prompt, refs, event.unified_msg_origin)
         )
